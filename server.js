@@ -1,12 +1,12 @@
 require("dotenv").config();
 const http = require("http");
-const fs   = require("fs");
-const path = require("path");
+const { Pool } = require("pg");
 const Anthropic = require("@anthropic-ai/sdk");
 
 const client = new Anthropic.default({ apiKey: process.env.ANTHROPIC_API_KEY });
-const LEADS_FILE = path.join(__dirname, "leads.json");
-const LEADS_KEY  = process.env.LEADS_KEY || "nublora2024";
+const LEADS_KEY = process.env.LEADS_KEY || "nublora2024";
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false } });
 
 const SYSTEM_PROMPT = `Eres Nora, asistente de ventas de Nublora.cl. Vendes la DUAL-HEAD SHAVER™ a $27.990 CLP. Envío gratis a Chile en 2-5 días. Impermeable IPX7, cuchillas hipoalergénicas, recarga USB-C, 761 reseñas 4.6/5. Devolución gratis 30 días, pagas al recibir.
 
@@ -23,6 +23,20 @@ const CORS_HEADERS = {
   "Access-Control-Allow-Headers": "Content-Type",
 };
 
+// ── DB setup ─────────────────────────────────────────────────────────────────
+
+async function initDB() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS leads (
+      id          SERIAL PRIMARY KEY,
+      contact     TEXT UNIQUE NOT NULL,
+      type        TEXT NOT NULL,
+      last_message TEXT,
+      created_at  TIMESTAMPTZ DEFAULT NOW()
+    )
+  `);
+}
+
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
 function extractContact(text) {
@@ -35,20 +49,23 @@ function extractContact(text) {
   return null;
 }
 
-function saveLead(contact, type, lastMessage) {
-  let leads = [];
-  try { leads = JSON.parse(fs.readFileSync(LEADS_FILE, "utf8")); } catch (_) {}
-
-  if (leads.find((l) => l.contact === contact)) return;
-
-  const lead = { contact, type, lastMessage, timestamp: new Date().toISOString() };
-  leads.push(lead);
-  fs.writeFileSync(LEADS_FILE, JSON.stringify(leads, null, 2));
-  console.log("[LEAD]", JSON.stringify(lead));
+async function saveLead(contact, type, lastMessage) {
+  try {
+    await pool.query(
+      `INSERT INTO leads (contact, type, last_message)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (contact) DO NOTHING`,
+      [contact, type, lastMessage]
+    );
+    console.log("[LEAD]", JSON.stringify({ contact, type, lastMessage }));
+  } catch (err) {
+    console.error("[LEAD ERROR]", err.message);
+  }
 }
 
-function readLeads() {
-  try { return JSON.parse(fs.readFileSync(LEADS_FILE, "utf8")); } catch (_) { return []; }
+async function readLeads() {
+  const { rows } = await pool.query("SELECT * FROM leads ORDER BY created_at DESC");
+  return rows;
 }
 
 // ── Server ───────────────────────────────────────────────────────────────────
@@ -68,9 +85,14 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ error: "Unauthorized" }));
       return;
     }
-    const leads = readLeads();
-    res.writeHead(200, { "Content-Type": "application/json", ...CORS_HEADERS });
-    res.end(JSON.stringify({ total: leads.length, leads }));
+    try {
+      const leads = await readLeads();
+      res.writeHead(200, { "Content-Type": "application/json", ...CORS_HEADERS });
+      res.end(JSON.stringify({ total: leads.length, leads }));
+    } catch (err) {
+      res.writeHead(500, { "Content-Type": "application/json", ...CORS_HEADERS });
+      res.end(JSON.stringify({ error: err.message }));
+    }
     return;
   }
 
@@ -91,9 +113,8 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
-      // Detect contact info before sending to Claude
       const contact = extractContact(message);
-      if (contact) saveLead(contact.value, contact.type, message);
+      if (contact) await saveLead(contact.value, contact.type, message);
 
       const messages = [...history, { role: "user", content: message }];
 
@@ -119,6 +140,6 @@ const server = http.createServer(async (req, res) => {
 });
 
 const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => {
-  console.log(`Nublora chatbot escuchando en http://localhost:${PORT}`);
-});
+initDB()
+  .then(() => server.listen(PORT, () => console.log(`Nublora chatbot escuchando en http://localhost:${PORT}`)))
+  .catch((err) => { console.error("DB init failed:", err.message); process.exit(1); });
