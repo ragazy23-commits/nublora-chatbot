@@ -43,7 +43,7 @@ function extractContact(text) {
   const email = text.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
   if (email) return { value: email[0], type: "email" };
 
-  const phone = text.match(/(\+?56[\s-]?)?(9\d[\s-]?\d{4}[\s-]?\d{4}|\d{8,9})/);
+  const phone = text.match(/(\+?56[\s-]?)?9(?:[\s-]?\d){8}/);
   if (phone) return { value: phone[0].replace(/[\s-]/g, ""), type: "whatsapp" };
 
   return null;
